@@ -1,3 +1,5 @@
-aiogram
-apscheduler
-python-dotenv
+aiogram>=3.13,<4
+apscheduler>=3.10,<4
+asyncpg>=0.29
+python-dotenv>=1.0
+tzdata
