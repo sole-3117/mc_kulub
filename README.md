@@ -1,124 +1,124 @@
-# MC Club Nazoratchi Boti
+# MC Club Nazoratchi Boti (v2)
 
-MC Club Telegram guruhini boshqarish, aʼzolarni roʻyxatga olish va topshiriqlarni kuzatish uchun Python’da yozilgan bot. Bot vazifalarni eʼlon qiladi, aʼzolardan topshiriqlarni qabul qiladi, mentorlar tekshiruviga yuboradi va dedlayn tugagach bajarilmagan ishlarni tekshiradi.
+MC Club Telegram guruhi uchun bot. U **vazifalarni e'lon qiladi**, a'zolardan **topshiriqlarni qabul qiladi**, mentorlar **daraja beradi**, dedlayn tugagach **topshirmaganlarga jarima** yozadi va har hafta **reyting** e'lon qiladi. **Testlar** va **rejalar** vazifalardan alohida.
 
-## Imkoniyatlari
+## Qanday ishlaydi
 
-- Yangi aʼzolarni qoidalar bilan tanishtirish va qoidalarni qabul qilmaguncha guruhda yozishni cheklash.
-- Aʼzolarni roʻyxatga olish va faol aʼzolar statistikasini yuritish.
-- Guruh va kanalni bot ichidagi boshqaruv panelidan ulash.
-- Topshiriq, qoʻllanma havolasi va dedlaynni eʼlon qilish.
-- `#vazifa` xeshtegi bilan yuborilgan matn, havola yoki fayllarni mentorlar tekshiruviga yuborish.
-- Mentorlar topshiriqni qabul qilishi yoki qayta ishlash uchun qaytarishi.
-- Dedlayn tugaganda topshirmagan aʼzolarga strike berish; 3 ta strike toʻplanganda guruhdan chetlatish.
-- Sababli kechikish soʻrovlarini qabul qilish va admin tasdigʻiga yuborish.
-- SQLite maʼlumotlar bazasida bot sozlamalari, foydalanuvchilar, topshiriqlar va natijalarni saqlash.
-- Render kabi hostinglarda health-check uchun `/` va `/health` endpointlarini taqdim etish.
+```
+Admin vazifa e'lon qiladi ──► A'zo #vazifa bilan topshiradi ──► Mentor daraja beradi
+                                                                      │
+Dushanba 00:00: reyting e'lon, jarimalar tozalanadi ◄── Dedlayn: topshirmaganga jarima
+```
 
-## Talablar
-
-- Python 3.10 yoki undan yangi versiyasi.
-- Telegram bot tokeni. Uni [@BotFather](https://t.me/BotFather) orqali oling.
-- Botni guruhda administrator qilish. Aʼzolarni cheklash/chetlatish uchun botga tegishli administrator huquqlarini bering.
-
-## Oʻrnatish va sozlash
-
-1. Repozitoriyani klonlab, loyiha katalogiga oʻting:
-
-   ```bash
-   git clone https://github.com/sole-3117/mc_kulub.git
-   cd mc_kulub
-   ```
-
-2. Virtual muhit yarating va faollashtiring:
-
-   ```bash
-   python -m venv .venv
-   ```
-
-   Linux/macOS:
-
-   ```bash
-   source .venv/bin/activate
-   ```
-
-   Windows PowerShell:
-
-   ```powershell
-   .venv\Scripts\Activate.ps1
-   ```
-
-3. Bogʻliqliklarni oʻrnating:
-
-   ```bash
-   python -m pip install -r requirements.txt
-   ```
-
-4. Loyiha katalogida `.env` faylini yarating:
-
-   ```env
-   BOT_TOKEN=bu_yerga_bot_tokeni
-   OWNER_ID=6887251996
-   # Ixtiyoriy: SQLite fayli nomi yoki yoʻli
-   # DB_PATH=mc_club.db
-   # Ixtiyoriy: web-server porti (hosting tomonidan berilishi mumkin)
-   # PORT=10000
-   ```
-
-   `OWNER_ID` — bot egasining Telegram raqamli ID-si. Kod aynan `OWNER_ID` parametrini oʻqiydi; `MAIN_ADMIN` nomi ishlatilmaydi. `BOT_TOKEN` va ID-ni ommaviy repozitoriyaga joylamang. Agar haqiqiy token repozitoriyaga chiqib ketgan boʻlsa, uni BotFather orqali bekor qilib, yangisini oling.
-
-5. Botni ishga tushiring:
-
-   ```bash
-   python bot.py
-   ```
-
-Birinchi ishga tushishda `mc_club.db` maʼlumotlar bazasi va `bot.log` log fayli yaratiladi (agar `DB_PATH` boshqa qiymatga oʻrnatilmagan boʻlsa).
-
-## Botdan foydalanish
-
-### Dastlabki sozlash
-
-1. Botni guruhga qoʻshib, administrator qiling.
-2. Bot egasi yoki admin guruh ichida `/set_group` buyrugʻini yuborib guruhni ulang.
-3. Bot bilan shaxsiy chatda `/panel` buyrugʻini yuboring. Panel orqali kanalni, qoʻllanma havolasini va adminlarni sozlash mumkin.
-4. Paneldagi **Yangi vazifa eʼlon qilish** tugmasi yoki `/new_task` buyrugʻi orqali vazifa yarating. Vazifa matni, qoʻllanma havolasi va dedlayn `YYYY-MM-DD HH:MM` formatida kiritiladi. Vaqt mintaqasi — Oʻzbekiston (`Asia/Tashkent`).
-
-### Aʼzolar uchun buyruqlar
-
-| Buyruq yoki format | Vazifasi |
+| Nima | Qoida |
 | --- | --- |
-| `/start` | Botni boshlash; adminlar uchun boshqaruv panelini ochadi. |
-| `/qoidalar`, `/shartlar`, `/help` | Qoidalar, joriy qoʻllanma va faol vazifa dedlaynini koʻrsatadi. |
-| `/reg` | Foydalanuvchini bot bazasiga roʻyxatdan oʻtkazadi. |
-| `#vazifa` | Xabarga qoʻshilganda faol vazifa topshirigʻini tekshiruvga yuboradi. Fayl yoki rasm yuborilsa, xeshtegni caption ichida yozish mumkin. |
-| `/uzr sabab` | Dedlayndan kamida 12 soat oldin sababli kechikish soʻrovini adminga yuboradi. |
+| **Vazifa** | Majburiy. Topshirmaganga **jarima** (strike) yoziladi. |
+| **Test** | Majburiy, lekin **jarima yo'q**. Natija reytingga ball bo'lib qo'shiladi. |
+| **Reja** | Oldindan xabar berish: e'lon + 1 kun va 1 soat oldin eslatma. |
+| **Jarima** | Standart: **1 hafta ichida 3 ta** jarima olgan a'zo guruhdan chiqariladi. Admin panelda o'zgartiradi. Faqat vazifalar uchun. |
+| **Chiqarilgan a'zo** | Guruhda **ban** bo'lib qoladi va admin bilan bog'lanadi. Admin vazifa beradi; tenglashgach panelda **«Qaytarish»** tugmasini bosadi. |
+| **Jarimalar tozalanishi** | Har **dushanba 00:00** (O'zbekiston vaqti). |
 
-### Admin buyruqlari
+### Darajalar va reyting
+
+| Daraja | Ball |
+| --- | --- |
+| 🌟 A'lo | 3 |
+| 👍 Yaxshi | 2 |
+| 🆗 Qoniqarli | 1 |
+| ❌ Talabga javob bermaydi / topshirmagan | 0 |
+
+- Reyting **haftalik jami ball** bo'yicha tuziladi (dushanba–yakshanba, shu haftada dedlayni tushgan vazifa va testlar).
+- **Ball teng bo'lsa — bir o'rin** (bir o'rinda bir nechta kishi bo'lishi mumkin). O'rin ichida ballga avval yetgan kishi yuqorida turadi.
+- Har dushanba 00:00 da o'tgan hafta reytingi guruh va kanalga e'lon qilinadi. Joriy hafta: `/reyting`.
+
+### Testlar (admin turini tanlaydi)
+
+| Tur | Qanday o'tadi | Daraja kim beradi |
+| --- | --- | --- |
+| 🔗 Tashqi havola | Google Form va h.k. A'zo natijasini `#test` bilan yuboradi. | Mentor tugma bilan |
+| 🤖 Bot ichida | E'londagi tugma → bot savollarni shaxsiy chatda beradi. | Bot, foiz bo'yicha |
+| 📊 Guruhda quiz | Bot guruhga Telegram quiz yuboradi (quiz kanalga yuborilmaydi). | Bot, dedlaynda foiz bo'yicha |
+
+Foiz chegaralari (standart): A'lo ≥ 90%, Yaxshi ≥ 70%, Qoniqarli ≥ 50%, undan past — talabga javob bermaydi. Panelda o'zgartiriladi.
+
+## Buyruqlar
+
+### A'zolar uchun
 
 | Buyruq | Vazifasi |
 | --- | --- |
-| `/panel` | Bot sozlamalari va boshqaruv paneli. |
-| `/set_group` | Guruh ichida yuborilganda shu guruhni botga ulaydi. |
-| `/new_task` | Yangi topshiriq yaratish jarayonini boshlaydi. |
-| `/read` yoki `/doc` | Xabarga reply qilib ishlatilganda qoʻllanma havolasini javob sifatida yuboradi. |
+| `#vazifa 5` | 5-vazifani topshirish (matn, havola yoki fayl; faylda izohga yozing). Faol vazifa bitta bo'lsa raqam shart emas. Guruhga ham, botga ham yuborish mumkin. |
+| `#test 3` | Havola orqali testning natijasini topshirish. |
+| `/uzr sabab` yoki `/uzr 5 sabab` | Sababli kechikish (dedlayndan kamida 12 soat oldin). Admin qabul qilsa, jarima yozilmaydi. |
+| `/reyting` | Joriy hafta reytingi. |
+| `/reja` | Kelgusi rejalar. |
+| `/qoidalar` | Qoidalar, qo'llanma va faol dedlaynlar. |
+| `/reg` | Ro'yxatdan o'tish. |
 
-Panelda guruh/kanalni sozlash, qoʻllanma havolasini almashtirish, admin qoʻshish yoki oʻchirish, statistika koʻrish va strike’larni tozalash imkoniyatlari mavjud. Adminlarni qoʻshish va oʻchirish faqat bot egasiga ruxsat etiladi.
+Qoidalar tugmasini bosmagan yangi a'zo guruhda yoza olmaydi.
 
-## Hosting va health-check
+### Adminlar uchun
 
-Bot polling bilan ishlaydi va qoʻshimcha web-serverni `0.0.0.0` manzilida ishga tushiradi. Port `PORT` muhit oʻzgaruvchisidan olinadi; u berilmasa `10000` ishlatiladi. Monitoring uchun `/` yoki `/health` manziliga soʻrov yuborish mumkin.
+`/panel` (botning shaxsiy chatida) hamma narsani tugmalar bilan ochadi:
 
-Hostingda `BOT_TOKEN` va `OWNER_ID` ni maxfiy environment variables sifatida sozlang. SQLite maʼlumotlar bazasi fayli saqlanib qolishi uchun doimiy disk (persistent storage) ulang; aks holda hosting qayta ishga tushganda lokal maʼlumotlar yoʻqolishi mumkin.
+| Tugma | Nima qiladi |
+| --- | --- |
+| 📝 Vazifa e'lon qilish | Matn → qo'llanma havolasi → dedlayn. Guruh va kanalga e'lon. |
+| 🧪 Test e'lon qilish | Turini tanlang → savollar yoki havola → dedlayn. |
+| 📅 Reja qo'shish / 📋 Rejalar | Reja qo'shish va o'chirish. |
+| 🏆 Reyting / 📊 Statistika | Joriy reyting; faol a'zolar va jarimalar. |
+| ⚙️ Qoidalar sozlamasi | Jarima soni va haftasi, test foiz chegaralari. |
+| 🚫 Chiqarilganlar | Chiqarilganlar ro'yxati va **«Qaytarish»** tugmasi. |
+| 👥 Guruh / 📢 Kanal / 📚 Qo'llanma | Ulanishlar va asosiy qo'llanma havolasi. |
+| 👮 Admin qo'shish / o'chirish | Faqat bot egasi (`OWNER_ID`). |
+| ♻️ A'zo jarimasini tozalash | Bitta a'zoning jarimasini 0 qiladi. |
 
-## Loyiha fayllari
+Qo'shimcha: guruhda `/set_group` (guruhni ulash), `/read` (savolga reply qilib — qo'llanmaga yo'naltiradi), `/new_task`, `/new_test`, `/new_plan` (botning shaxsiy chatida).
 
-- `bot.py` — Telegram bot, buyruqlar, topshiriq/strike logikasi va web health-check.
-- `requirements.txt` — Python bogʻliqliklari (`aiogram`, `apscheduler`, `python-dotenv`).
-- `.env` — maxfiy sozlamalar; uni repozitoriyaga yuklamang.
-- `mc_club.db` — ish vaqtida yaratiladigan SQLite bazasi.
-- `bot.log` — ish vaqtida yaratiladigan log fayli.
+Bot test savollarini shu ko'rinishda qabul qiladi (savollar orasida bo'sh qator):
 
-## Xavfsizlik eslatmasi
+```
+1. Python'da ro'yxat qaysi qavs bilan yoziladi?
+A) ()
+B) []
+C) {}
+Javob: B
+```
 
-Bot tokeni parol kabi maxfiy hisoblanadi. Uni README, kod, commit yoki ommaviy issue’larda saqlamang. Token tasodifan oshkor boʻlsa, BotFather orqali darhol yangilang.
+## O'rnatish
+
+Bot ma'lumotlarni **tashqi PostgreSQL** bazada saqlaydi (Render'da fayl doimiy emas). Jadvallar birinchi ishga tushishda o'zi yaratiladi.
+
+1. **Baza:** [Neon](https://neon.com) da bepul loyiha oching va **Connection string** ni nusxalang (`postgresql://...`). Supabase ishlatsangiz, uning *pooler* havolasini oling.
+2. **Bot:** [@BotFather](https://t.me/BotFather) dan token oling. Botni guruhga **administrator** qiling (a'zolarni cheklash va chiqarish huquqi bilan). Guruhda `/set_group` yozing.
+3. **Render:** *New → Web Service* → shu repozitoriya.
+   - Build: `pip install -r requirements.txt`
+   - Start: `python bot.py`
+   - Environment: `BOT_TOKEN`, `OWNER_ID`, `DATABASE_URL` (`PORT` ni Render o'zi beradi).
+4. **Uxlab qolmasligi uchun:** Render bepul servisi 15 daqiqa so'rov bo'lmasa uxlaydi. [UptimeRobot](https://uptimerobot.com) yoki cron-job.org orqali `https://<ilova>.onrender.com/health` manziliga **har 10 daqiqada** so'rov yuboring. Servis uxlab qolsa ham, dedlayn, eslatma va dushanba ishlari qayta ishga tushganda o'zi bajariladi.
+
+Kompyuterda: `.env.example` ni `.env` ga nusxalab to'ldiring, `pip install -r requirements.txt`, `python bot.py`. Termux'da `asyncpg` o'rnatilmasligi mumkin; u holda sinovni Render'da qiling.
+
+> v1 ning SQLite bazasi (`mc_club.db`) ko'chirilmaydi: v2 yangi bazada noldan boshlanadi.
+
+## Fayllar
+
+| Fayl | Vazifasi |
+| --- | --- |
+| `bot.py` | Ishga tushirish va health-check |
+| `config.py`, `loader.py` | Sozlamalar; bot, dispatcher, scheduler |
+| `db.py` | PostgreSQL: jadvallar, so'rovlar, qayta ulanish |
+| `rules.py` | Darajalar, ballar, jarima va test chegaralari |
+| `jobs.py` | Dedlayn tekshiruvi, eslatmalar, dushanba ishlari |
+| `rating.py` | Haftalik reyting |
+| `queries.py`, `utils.py` | Umumiy yordamchilar |
+| `handlers/tasks.py` | Vazifa e'loni, topshirish, baholash |
+| `handlers/tests.py` | Testlar (havola, bot ichida, quiz) |
+| `handlers/plans.py` | Rejalar |
+| `handlers/members.py` | Kirish, `/uzr`, `/qoidalar`, `/reyting` |
+| `handlers/panel.py` | Admin paneli, sozlamalar, chiqarilganlar |
+
+## Xavfsizlik
+
+`BOT_TOKEN` parol kabi maxfiy. `.env` ni GitHub'ga yuklamang (`.gitignore` buni to'sadi). Token ochiq chiqib qolsa, BotFather orqali darhol yangilang.
