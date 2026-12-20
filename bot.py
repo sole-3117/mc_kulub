@@ -1,5 +1,5 @@
 import asyncio
-import html
+import json
 import logging
 import os
 import sqlite3
@@ -7,916 +7,1006 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from aiohttp import web
-from aiogram import Bot, Dispatcher, F, Router, types
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.filters import ChatMemberUpdatedFilter, Command, IS_MEMBER, IS_NOT_MEMBER
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
-    ChatPermissions,
-    ErrorEvent,
+    CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from dotenv import load_dotenv
 
-# ==========================================
-# 1. MUHIT O'ZGARUVCHILARI VA VAQT MINTAQASI
-# ==========================================
 load_dotenv()
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-OWNER_ID = int(os.getenv("OWNER_ID", "0"))
-TZ = ZoneInfo("Asia/Tashkent")
-
-if not BOT_TOKEN or not OWNER_ID:
-    raise ValueError("XATO: .env faylida BOT_TOKEN va OWNER_ID ko'rsatilishi shart!")
-
 logging.basicConfig(
+    filename="bot.log",
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[
-        logging.FileHandler("bot.log", encoding="utf-8"),
-        logging.StreamHandler()
-    ]
 )
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("mc_club_v2")
 
-bot = Bot(token=BOT_TOKEN)
-dp = Dispatcher()
-router = Router()
-dp.include_router(router)
-scheduler = AsyncIOScheduler(timezone=TZ)
-
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 DB_PATH = os.getenv("DB_PATH", "mc_club.db")
+PORT = int(os.getenv("PORT", "10000"))
+TZ = ZoneInfo("Asia/Tashkent")
+
+GRADE_POINTS = {
+    "alo": 100,
+    "yaxshi": 75,
+    "qoniqarli": 50,
+    "talabga_javob_bermaydi": 0,
+}
+
+GRADE_LABELS = {
+    "alo": "A'lo",
+    "yaxshi": "Yaxshi",
+    "qoniqarli": "Qoniqarli",
+    "talabga_javob_bermaydi": "Talabga javob bermaydi",
+}
 
 
-def now_uz() -> datetime:
-    """O'zbekiston joriy vaqtini qaytaradi"""
-    return datetime.now(TZ).replace(tzinfo=None)
+def now_tz() -> datetime:
+    return datetime.now(TZ)
 
 
-# ==========================================
-# 2. XAVFSIZ MA'LUMOTLAR BAZASI (SQLite WAL)
-# ==========================================
-def get_db():
-    conn = sqlite3.connect(DB_PATH, timeout=20.0)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys=ON;")
+def current_week_key(dt: datetime | None = None) -> str:
+    d = dt or now_tz()
+    year, week, _ = d.isocalendar()
+    return f"{year}-W{week:02d}"
+
+
+def get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
     return conn
 
 
-def init_db():
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT
-            )
-        """)
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS admins (
-                user_id INTEGER PRIMARY KEY,
-                added_at TEXT
-            )
-        """)
-        c.execute("INSERT OR IGNORE INTO admins (user_id, added_at) VALUES (?, datetime('now'))", (OWNER_ID,))
+def init_db() -> None:
+    conn = get_conn()
+    cur = conn.cursor()
 
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                username TEXT,
-                full_name TEXT,
-                strikes INTEGER DEFAULT 0,
-                is_active INTEGER DEFAULT 1
-            )
-        """)
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS tasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT,
-                doc_url TEXT,
-                deadline TEXT,
-                is_closed INTEGER DEFAULT 0
-            )
-        """)
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS submissions (
-                user_id INTEGER,
-                task_id INTEGER,
-                status TEXT DEFAULT 'pending',
-                PRIMARY KEY (user_id, task_id)
-            )
-        """)
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS excuses (
-                user_id INTEGER,
-                task_id INTEGER,
-                reason TEXT,
-                status TEXT DEFAULT 'pending',
-                PRIMARY KEY (user_id, task_id)
-            )
-        """)
-        conn.commit()
-
-
-def get_setting(key: str, default: str = None) -> str:
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute("SELECT value FROM settings WHERE key = ?", (key,))
-        row = c.fetchone()
-        return row[0] if row else default
-
-
-def set_setting(key: str, value: str):
-    with get_db() as conn:
-        conn.execute(
-            "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (key, str(value))
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            full_name TEXT,
+            strikes INTEGER NOT NULL DEFAULT 0,
+            is_banned INTEGER NOT NULL DEFAULT 0,
+            joined_at TEXT NOT NULL
         )
-        conn.commit()
+        """
+    )
 
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            group_id INTEGER,
+            channel_id INTEGER,
+            guide_url TEXT DEFAULT '',
+            weekly_strike_limit INTEGER NOT NULL DEFAULT 3,
+            auto_weekly_reset INTEGER NOT NULL DEFAULT 1
+        )
+        """
+    )
+    cur.execute("INSERT OR IGNORE INTO settings (id) VALUES (1)")
 
-def get_group_id() -> int:
-    val = get_setting("group_id")
-    return int(val) if val else 0
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS admins (
+            user_id INTEGER PRIMARY KEY
+        )
+        """
+    )
+    if OWNER_ID:
+        cur.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (OWNER_ID,))
 
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS strike_archives (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            week_key TEXT NOT NULL,
+            user_id INTEGER NOT NULL,
+            strikes_count INTEGER NOT NULL,
+            reset_mode TEXT NOT NULL,
+            reset_by INTEGER,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
 
-def get_channel_id() -> str:
-    return get_setting("channel_id", "")
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS plans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            kind TEXT NOT NULL, -- 'task' | 'test' | 'event'
+            external_url TEXT DEFAULT '',
+            deadline_at TEXT NOT NULL,
+            notified_24h INTEGER NOT NULL DEFAULT 0,
+            notified_2h INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_submissions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            plan_id INTEGER,
+            user_id INTEGER NOT NULL,
+            content TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending', -- pending | approved | rejected
+            grade TEXT,
+            reviewed_by INTEGER,
+            submitted_at TEXT NOT NULL
+        )
+        """
+    )
+
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS tests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            mode TEXT NOT NULL DEFAULT 'internal', -- 'internal' | 'external'
+            external_url TEXT DEFAULT '',
+            questions_json TEXT NOT NULL DEFAULT '[]',
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS test_results (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            test_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            score INTEGER NOT NULL,
+            total INTEGER NOT NULL,
+            grade TEXT NOT NULL,
+            submitted_at TEXT NOT NULL,
+            UNIQUE(test_id, user_id)
+        )
+        """
+    )
+
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS weekly_results (
+            week_key TEXT NOT NULL,
+            user_id INTEGER NOT NULL,
+            source_kind TEXT NOT NULL, -- 'task' | 'test'
+            grade TEXT NOT NULL,
+            score INTEGER NOT NULL,
+            submitted_at TEXT NOT NULL,
+            PRIMARY KEY (week_key, user_id, source_kind)
+        )
+        """
+    )
+
+    # Mavjud v1 users jadvalida ustunlar bo'lmasa qo'shish
+    existing_cols = {row[1] for row in cur.execute("PRAGMA table_info(users)").fetchall()}
+    if "strikes" not in existing_cols:
+        cur.execute("ALTER TABLE users ADD COLUMN strikes INTEGER NOT NULL DEFAULT 0")
+    if "is_banned" not in existing_cols:
+        cur.execute("ALTER TABLE users ADD COLUMN is_banned INTEGER NOT NULL DEFAULT 0")
+
+    conn.commit()
+    conn.close()
 
 
 def is_admin(user_id: int) -> bool:
     if user_id == OWNER_ID:
         return True
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute("SELECT 1 FROM admins WHERE user_id = ?", (user_id,))
-        return c.fetchone() is not None
+    conn = get_conn()
+    row = conn.execute("SELECT 1 FROM admins WHERE user_id = ?", (user_id,)).fetchone()
+    conn.close()
+    return row is not None
 
 
-def get_all_admins() -> list[int]:
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute("SELECT user_id FROM admins")
-        return [row[0] for row in c.fetchall()]
+def get_settings() -> sqlite3.Row:
+    conn = get_conn()
+    row = conn.execute("SELECT * FROM settings WHERE id = 1").fetchone()
+    conn.close()
+    return row
 
 
-def get_active_task():
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute("SELECT id, title, doc_url, deadline FROM tasks WHERE is_closed = 0 ORDER BY id DESC LIMIT 1")
-        return c.fetchone()
-
-
-# ==========================================
-# 3. YORDAMCHI XAVFSIZ FUNKSIYALAR
-# ==========================================
-FULL_PERMISSIONS = ChatPermissions(
-    can_send_messages=True,
-    can_send_audios=True,
-    can_send_documents=True,
-    can_send_photos=True,
-    can_send_videos=True,
-    can_send_video_notes=True,
-    can_send_voice_notes=True,
-    can_send_polls=True,
-    can_send_other_messages=True,
-    can_add_web_page_previews=True,
-)
-
-MUTE_PERMISSIONS = ChatPermissions(can_send_messages=False)
-
-
-async def safe_send(chat_id: int | str, text: str, reply_markup=None) -> types.Message | None:
-    if not chat_id:
-        return None
-    try:
-        return await bot.send_message(
-            chat_id=chat_id,
-            text=text,
-            parse_mode="HTML",
-            reply_markup=reply_markup,
-            disable_web_page_preview=True
-        )
-    except TelegramRetryAfter as e:
-        await asyncio.sleep(e.retry_after)
-        return await safe_send(chat_id, text, reply_markup)
-    except (TelegramForbiddenError, TelegramBadRequest) as e:
-        logger.warning(f"Xabar yuborib bo'lmadi ({chat_id}): {e}")
-        return None
-    except Exception as e:
-        logger.error(f"Kutilmagan xato safe_send ({chat_id}): {e}")
-        return None
-
-
-@dp.error()
-async def global_error_handler(event: ErrorEvent):
-    logger.exception(f"Global xatolik yuz berdi: {event.exception}")
-    return True
-
-
-# ==========================================
-# 4. BOT ICHIDAN BOSHQARUV PANELI (/panel)
-# ==========================================
-class SetupStates(StatesGroup):
-    waiting_channel = State()
-    waiting_doc = State()
-    waiting_new_admin = State()
-    waiting_del_admin = State()
-    waiting_reset_strike = State()
-
-
-def get_panel_kb() -> InlineKeyboardMarkup:
-    group_status = "✅ Ulangan" if get_group_id() else "❌ Ulanmagan"
-    channel_status = get_channel_id() or "❌ Ulanmagan"
-
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="➕ Yangi vazifa e'lon qilish", callback_data="panel:new_task")],
-        [
-            InlineKeyboardButton(text=f"👥 Guruh ({group_status})", callback_data="panel:info_group"),
-            InlineKeyboardButton(text=f"📢 Kanal ({channel_status})", callback_data="panel:set_channel")
-        ],
-        [InlineKeyboardButton(text="📚 Asosiy qo'llanma linkini o'zgartirish", callback_data="panel:set_doc")],
-        [
-            InlineKeyboardButton(text="👮‍♂️ Admin qo'shish", callback_data="panel:add_admin"),
-            InlineKeyboardButton(text="🗑 Admin o'chirish", callback_data="panel:del_admin")
-        ],
-        [
-            InlineKeyboardButton(text="📊 Statistika", callback_data="panel:stats"),
-            InlineKeyboardButton(text="♻️ Strike tozalash", callback_data="panel:reset_strike")
-        ]
-    ])
-
-
-@router.message(Command("start", "panel"))
-async def cmd_panel(message: types.Message, state: FSMContext):
-    await state.clear()
-    if message.chat.type != "private":
-        return
-    if not is_admin(message.from_user.id):
-        return await message.answer(
-            "🤖 <b>MC Club Nazoratchi Boti</b>\n\n"
-            "• Vazifa topshirish uchun xabaringizga <b>#vazifa</b> xeshtegini qo'shib yuboring.\n"
-            "• Sababli kechikish uchun: <code>/uzr sabab</code>\n"
-            "• Qoidalar va joriy dedlaynni ko'rish: /qoidalar",
-            parse_mode="HTML"
-        )
-
-    group_id = get_group_id()
-    channel_id = get_channel_id() or "Yo'q"
-    doc_url = html.escape(get_setting("default_doc", "O'rnatilmagan"))
-    admins_list = ", ".join(str(a) for a in get_all_admins())
-
-    text = (
-        "⚙️ <b>MC Club Boshqaruv Paneli</b>\n\n"
-        f"🔹 <b>Ulangan guruh ID:</b> <code>{group_id}</code>\n"
-        f"🔹 <b>Ulangan kanal:</b> <code>{html.escape(channel_id)}</code>\n"
-        f"🔹 <b>Asosiy qo'llanma:</b> {doc_url}\n"
-        f"🔹 <b>Adminlar ID:</b> <code>{admins_list}</code>\n"
-        f"🕒 <b>Server vaqti (UZ):</b> <code>{now_uz().strftime('%Y-%m-%d %H:%M')}</code>\n\n"
-        "💡 <i>Guruhni ulash uchun botni guruhga Admin qilib qo'shing va guruh ichida <code>/set_group</code> buyrug'ini yozing.</i>"
+def upsert_user(user_id: int, username: str | None, full_name: str) -> None:
+    conn = get_conn()
+    conn.execute(
+        """
+        INSERT INTO users (user_id, username, full_name, strikes, is_banned, joined_at)
+        VALUES (?, ?, ?, 0, 0, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            username = excluded.username,
+            full_name = excluded.full_name
+        """,
+        (user_id, username or "", full_name, now_tz().isoformat()),
     )
-    await message.answer(text, parse_mode="HTML", reply_markup=get_panel_kb(), disable_web_page_preview=True)
+    conn.commit()
+    conn.close()
+
+
+def archive_and_reset_strikes(
+    reset_mode: str,
+    reset_by: int | None = None,
+    target_user_id: int | None = None,
+) -> int:
+    week_key = current_week_key()
+    now_iso = now_tz().isoformat()
+    conn = get_conn()
+    cur = conn.cursor()
+
+    if target_user_id is not None:
+        rows = cur.execute(
+            "SELECT user_id, strikes FROM users WHERE user_id = ?",
+            (target_user_id,),
+        ).fetchall()
+    else:
+        rows = cur.execute(
+            "SELECT user_id, strikes FROM users WHERE strikes > 0"
+        ).fetchall()
+
+    count = 0
+    for r in rows:
+        cur.execute(
+            """
+            INSERT INTO strike_archives (week_key, user_id, strikes_count, reset_mode, reset_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (week_key, r["user_id"], r["strikes"], reset_mode, reset_by, now_iso),
+        )
+        count += 1
+
+    if target_user_id is not None:
+        cur.execute("UPDATE users SET strikes = 0 WHERE user_id = ?", (target_user_id,))
+    else:
+        cur.execute("UPDATE users SET strikes = 0")
+
+    conn.commit()
+    conn.close()
+    return count
+
+
+def record_weekly_result(user_id: int, source_kind: str, grade: str, score: int) -> None:
+    week_key = current_week_key()
+    now_iso = now_tz().isoformat()
+    conn = get_conn()
+    conn.execute(
+        """
+        INSERT INTO weekly_results (week_key, user_id, source_kind, grade, score, submitted_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(week_key, user_id, source_kind) DO UPDATE SET
+            grade = CASE WHEN excluded.score >= weekly_results.score THEN excluded.grade ELSE weekly_results.grade END,
+            score = MAX(weekly_results.score, excluded.score),
+            submitted_at = CASE WHEN excluded.score > weekly_results.score THEN excluded.submitted_at ELSE weekly_results.submitted_at END
+        """,
+        (week_key, user_id, source_kind, grade, score, now_iso),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_weekly_leaderboard(week_key: str, limit: int = 10) -> list[sqlite3.Row]:
+    conn = get_conn()
+    rows = conn.execute(
+        """
+        SELECT
+            wr.user_id,
+            COALESCE(u.full_name, CAST(wr.user_id AS TEXT)) AS full_name,
+            COALESCE(u.username, '') AS username,
+            SUM(wr.score) AS total_score,
+            MIN(wr.submitted_at) AS first_submit,
+            MAX(wr.grade) AS top_grade
+        FROM weekly_results wr
+        LEFT JOIN users u ON u.user_id = wr.user_id
+        WHERE wr.week_key = ?
+        GROUP BY wr.user_id
+        ORDER BY total_score DESC, first_submit ASC
+        LIMIT ?
+        """,
+        (week_key, limit),
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def score_to_grade(percent: float) -> str:
+    if percent >= 85:
+        return "alo"
+    if percent >= 65:
+        return "yaxshi"
+    if percent >= 40:
+        return "qoniqarli"
+    return "talabga_javob_bermaydi"
+
+
+# FSM States
+class AdminStates(StatesGroup):
+    waiting_strike_limit = State()
+    waiting_clear_user_id = State()
+    waiting_unban_user_id = State()
+    waiting_plan_title = State()
+    waiting_plan_kind = State()
+    waiting_plan_deadline = State()
+    waiting_plan_url = State()
+    waiting_test_title = State()
+    waiting_test_url = State()
+    waiting_test_questions = State()
+
+
+class TestStates(StatesGroup):
+    taking_test = State()
+
+
+router = Router()
+
+
+def main_menu_kb(admin: bool = False) -> ReplyKeyboardMarkup:
+    rows = [
+        [KeyboardButton(text="📝 Vazifalar"), KeyboardButton(text="✅ Testlar")],
+        [KeyboardButton(text="📅 Reja"), KeyboardButton(text="🏆 Reyting")],
+        [KeyboardButton(text="📌 Mening holatim")],
+    ]
+    if admin:
+        rows.append([KeyboardButton(text="🛠 Admin panel")])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
+
+def admin_panel_kb(settings: sqlite3.Row) -> InlineKeyboardMarkup:
+    limit = settings["weekly_strike_limit"]
+    auto_state = "ON" if settings["auto_weekly_reset"] else "OFF"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"⚙️ Strike limiti: {limit}/hafta", callback_data="adm:limit")],
+            [
+                InlineKeyboardButton(text="🧹 Barcha jarimani tozalash", callback_data="adm:clear_all"),
+                InlineKeyboardButton(text="🎯 1 user jarimasi", callback_data="adm:clear_user"),
+            ],
+            [InlineKeyboardButton(text="♻️ Guruhga qaytarish (Unban)", callback_data="adm:unban")],
+            [InlineKeyboardButton(text="➕ Reja qo'shish", callback_data="adm:add_plan")],
+            [
+                InlineKeyboardButton(text="➕ Ichki test", callback_data="adm:add_test_int"),
+                InlineKeyboardButton(text="🔗 Tashqi test", callback_data="adm:add_test_ext"),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"🔄 Haftalik avto-tozalash: {auto_state}",
+                    callback_data="adm:toggle_auto",
+                )
+            ],
+        ]
+    )
+
+
+@router.message(Command("start"))
+async def cmd_start(message: Message) -> None:
+    user = message.from_user
+    if not user:
+        return
+    upsert_user(user.id, user.username, user.full_name)
+    admin = is_admin(user.id)
+    await message.answer(
+        "MC Club Nazoratchi v2 ga xush kelibsiz!\n\n"
+        "Bo'limlar:\n"
+        "• 📝 Vazifalar — amaliy topshiriqlar (`#vazifa`)\n"
+        "• ✅ Testlar — ichki va tashqi testlar\n"
+        "• 📅 Reja — rejadagi ishlar va eslatmalar\n"
+        "• 🏆 Reyting — haftalik darajalar",
+        reply_markup=main_menu_kb(admin=admin),
+    )
 
 
 @router.message(Command("set_group"))
-async def cmd_set_group(message: types.Message):
-    if not is_admin(message.from_user.id):
+async def cmd_set_group(message: Message) -> None:
+    if not message.from_user or not is_admin(message.from_user.id):
         return
     if message.chat.type not in ("group", "supergroup"):
-        return await message.reply("❌ Bu buyruqni faqat guruh ichida yozing!")
-
-    set_setting("group_id", str(message.chat.id))
-    await message.reply(
-        f"✅ <b>Guruh muvaffaqiyatli ulandi!</b>\nGuruh ID: <code>{message.chat.id}</code>",
-        parse_mode="HTML"
-    )
-
-
-@router.callback_query(F.data.startswith("panel:"))
-async def handle_panel_callbacks(call: types.CallbackQuery, state: FSMContext):
-    if not is_admin(call.from_user.id):
-        return await call.answer("❌ Ruxsat yo'q!", show_alert=True)
-
-    action = call.data.split(":")[1]
-
-    if action == "info_group":
-        await call.answer(
-            "Guruhni ulash uchun botni guruhga Admin qiling va guruh ichida /set_group buyrug'ini yozing!",
-            show_alert=True
-        )
-
-    elif action == "set_channel":
-        await call.message.answer(
-            "📢 Kanal ID raqamini (masalan: <code>-100123456789</code>) yoki <code>@kanal_username</code> yuboring.\n"
-            "<i>Eslatma: Bot kanalda Admin bo'lishi kerak! O'chirish uchun 0 yuboring.</i>",
-            parse_mode="HTML"
-        )
-        await state.set_state(SetupStates.waiting_channel)
-        await call.answer()
-
-    elif action == "set_doc":
-        await call.message.answer("📚 Asosiy qo'llanma uchun yangi URL havolani yuboring:")
-        await state.set_state(SetupStates.waiting_doc)
-        await call.answer()
-
-    elif action == "add_admin":
-        if call.from_user.id != OWNER_ID:
-            return await call.answer("Faqat asosiy ega (Owner) yangi admin qo'sha oladi!", show_alert=True)
-        await call.message.answer("👮‍♂️ Yangi mentor/adminning Telegram ID raqamini yuboring:")
-        await state.set_state(SetupStates.waiting_new_admin)
-        await call.answer()
-
-    elif action == "del_admin":
-        if call.from_user.id != OWNER_ID:
-            return await call.answer("Faqat asosiy ega (Owner) admin o'chira oladi!", show_alert=True)
-        await call.message.answer("🗑 O'chiriladigan adminning Telegram ID raqamini yuboring:")
-        await state.set_state(SetupStates.waiting_del_admin)
-        await call.answer()
-
-    elif action == "stats":
-        with get_db() as conn:
-            c = conn.cursor()
-            c.execute("SELECT COUNT(*) FROM users WHERE is_active = 1")
-            active_cnt = c.fetchone()[0]
-            c.execute("SELECT user_id, username, full_name, strikes FROM users WHERE is_active = 1 AND strikes > 0 ORDER BY strikes DESC")
-            striked_users = c.fetchall()
-
-        striked_text = "\n".join(
-            f"• {html.escape(u[2])} (@{html.escape(u[1] or 'yoq')}) — <b>{u[3]}/3</b> [ID: <code>{u[0]}</code>]"
-            for u in striked_users
-        ) or "Hozircha hech kimda Strike yo'q 🎉"
-
-        await call.message.answer(
-            f"📊 <b>Klub Statistikasi:</b>\n\n"
-            f"👥 Faol a'zolar soni: <b>{active_cnt} ta</b>\n\n"
-            f"⚠️ <b>Strike olganlar:</b>\n{striked_text}",
-            parse_mode="HTML"
-        )
-        await call.answer()
-
-    elif action == "reset_strike":
-        await call.message.answer("♻️ Strike'lari tozalanadigan a'zoning Telegram ID raqamini yuboring:")
-        await state.set_state(SetupStates.waiting_reset_strike)
-        await call.answer()
-
-    elif action == "new_task":
-        if not get_group_id():
-            return await call.answer("❌ Avval guruhni ulang (/set_group)!", show_alert=True)
-        await call.message.answer("📝 Yangi mashg'ulot matni va vazifa shartini yuboring:")
-        await state.set_state(TaskCreation.waiting_for_title)
-        await call.answer()
-
-
-@router.message(SetupStates.waiting_channel)
-async def save_channel(message: types.Message, state: FSMContext):
-    val = message.text.strip()
-    set_setting("channel_id", "" if val == "0" else val)
-    await state.clear()
-    await message.answer("✅ Kanal sozlamasi saqlandi! /panel")
-
-
-@router.message(SetupStates.waiting_doc)
-async def save_doc(message: types.Message, state: FSMContext):
-    set_setting("default_doc", message.text.strip())
-    await state.clear()
-    await message.answer("✅ Asosiy qo'llanma linki yangilandi! /panel")
-
-
-@router.message(SetupStates.waiting_new_admin)
-async def save_new_admin(message: types.Message, state: FSMContext):
-    if not message.text.strip().isdigit():
-        return await message.answer("❌ Iltimos, faqat raqamdan iborat ID yuboring!")
-    new_id = int(message.text.strip())
-    with get_db() as conn:
-        conn.execute("INSERT OR IGNORE INTO admins (user_id, added_at) VALUES (?, datetime('now'))", (new_id,))
-        conn.commit()
-    await state.clear()
-    await message.answer(f"✅ <code>{new_id}</code> adminlar ro'yxatiga qo'shildi! /panel", parse_mode="HTML")
-
-
-@router.message(SetupStates.waiting_del_admin)
-async def delete_admin(message: types.Message, state: FSMContext):
-    if not message.text.strip().isdigit():
-        return await message.answer("❌ Faqat raqam yuboring!")
-    del_id = int(message.text.strip())
-    if del_id == OWNER_ID:
-        return await message.answer("❌ Asosiy egani o'chirib bo'lmaydi!")
-    with get_db() as conn:
-        conn.execute("DELETE FROM admins WHERE user_id = ?", (del_id,))
-        conn.commit()
-    await state.clear()
-    await message.answer(f"🗑 <code>{del_id}</code> adminlikdan olindi! /panel", parse_mode="HTML")
-
-
-@router.message(SetupStates.waiting_reset_strike)
-async def reset_user_strike(message: types.Message, state: FSMContext):
-    if not message.text.strip().isdigit():
-        return await message.answer("❌ Faqat raqamdan iborat Telegram ID yuboring!")
-    uid = int(message.text.strip())
-    with get_db() as conn:
-        conn.execute("UPDATE users SET strikes = 0, is_active = 1 WHERE user_id = ?", (uid,))
-        conn.commit()
-    await state.clear()
-    await message.answer(f"♻️ Foydalanuvchi (<code>{uid}</code>) strike'lari 0 qilindi! /panel", parse_mode="HTML")
-
-
-# ==========================================
-# 5. SHARTLI KIRISH (Onboarding & Rozilik filtri)
-# ==========================================
-@router.chat_member(ChatMemberUpdatedFilter(IS_NOT_MEMBER >> IS_MEMBER))
-async def on_user_join(event: types.ChatMemberUpdated):
-    group_id = get_group_id()
-    if not group_id or event.chat.id != group_id:
+        await message.answer("Bu buyruqni guruh ichida yuboring.")
         return
-    user = event.new_chat_member.user
-    if user.is_bot or is_admin(user.id):
+    conn = get_conn()
+    conn.execute("UPDATE settings SET group_id = ? WHERE id = 1", (message.chat.id,))
+    conn.commit()
+    conn.close()
+    await message.answer(f"Guruh ulandi: `{message.chat.id}`", parse_mode="Markdown")
+
+
+@router.message(F.text == "🛠 Admin panel")
+@router.message(Command("panel"))
+async def cmd_panel(message: Message) -> None:
+    if not message.from_user or not is_admin(message.from_user.id):
         return
-
-    try:
-        await bot.restrict_chat_member(chat_id=group_id, user_id=user.id, permissions=MUTE_PERMISSIONS)
-    except Exception as e:
-        logger.warning(f"Yangi a'zoni cheklashda xatolik ({user.id}): {e}")
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(
-            text="✅ Qoidalarga roziman va topshiriqlarni bajaraman",
-            callback_data=f"accept_rules:{user.id}"
-        )
-    ]])
-
-    safe_name = html.escape(f"@{user.username}" if user.username else user.full_name)
-    await safe_send(
-        chat_id=group_id,
-        text=(
-            f"Xush kelibsiz, <b>{safe_name}</b>!\n\n"
-            f"📌 <b>MC Club ichki qoidalari:</b>\n"
-            f"1. Berilgan topshiriqlarni dedlayngacha bajarish shart.\n"
-            f"2. Topshiriq bajarmaslik 1 ta Strike (ogohlantirish) berilishiga sabab bo'ladi.\n"
-            f"3. 3 ta Strike olgan a'zo guruhdan avtomatik chetlatiladi.\n"
-            f"4. Savol berishdan oldin qo'llanma bilan tanishib chiqing.\n\n"
-            f"Guruhda yozish huquqini olish uchun quyidagi tugmani bosing:"
-        ),
-        reply_markup=kb
-    )
+    s = get_settings()
+    await message.answer("🛠 Admin boshqaruv paneli:", reply_markup=admin_panel_kb(s))
 
 
-@router.message(Command("reg"))
-async def manual_register(message: types.Message):
-    user = message.from_user
-    if user.is_bot:
+@router.message(F.text == "📌 Mening holatim")
+async def cmd_status(message: Message) -> None:
+    if not message.from_user:
         return
-    with get_db() as conn:
-        conn.execute("""
-            INSERT INTO users (user_id, username, full_name, strikes, is_active)
-            VALUES (?, ?, ?, 0, 1)
-            ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, full_name=excluded.full_name, is_active=1
-        """, (user.id, user.username, user.full_name))
-        conn.commit()
-    await message.reply("✅ Siz MC Club nazorat bazasiga muvaffaqiyatli ro'yxatga olindingiz!")
-
-
-@router.callback_query(F.data.startswith("accept_rules:"))
-async def accept_rules_callback(call: types.CallbackQuery):
-    target_user_id = int(call.data.split(":")[1])
-    if call.from_user.id != target_user_id:
-        return await call.answer("❌ Bu tugma faqat yangi qo'shilgan a'zo uchun!", show_alert=True)
-
-    user = call.from_user
-    group_id = get_group_id()
-
-    try:
-        await bot.restrict_chat_member(chat_id=group_id, user_id=user.id, permissions=FULL_PERMISSIONS)
-    except Exception as e:
-        logger.warning(f"Unmute xatoligi ({user.id}): {e}")
-
-    with get_db() as conn:
-        conn.execute("""
-            INSERT INTO users (user_id, username, full_name, strikes, is_active)
-            VALUES (?, ?, ?, 0, 1)
-            ON CONFLICT(user_id) DO UPDATE SET is_active=1, username=excluded.username, full_name=excluded.full_name
-        """, (user.id, user.username, user.full_name))
-        conn.commit()
-
-    safe_name = html.escape(user.full_name)
-    try:
-        await call.message.edit_text(
-            f"✅ <b>{safe_name}</b> qoidalarni qabul qildi va ro'yxatga olindi. Omad!",
-            parse_mode="HTML"
-        )
-    except TelegramBadRequest:
-        pass
-
-
-# ==========================================
-# 6. YANGI TOPSHIRIQ QO'SHISH (Guruh + Kanalga e'lon)
-# ==========================================
-class TaskCreation(StatesGroup):
-    waiting_for_title = State()
-    waiting_for_doc = State()
-    waiting_for_deadline = State()
-
-
-@router.message(Command("new_task"))
-async def cmd_new_task(message: types.Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        return
-    if not get_group_id():
-        return await message.answer("❌ Avval guruh ichida <code>/set_group</code> buyrug'ini yozib guruhni ulang!", parse_mode="HTML")
-    await message.answer("📝 Yangi mashg'ulot matni va vazifa shartini yuboring:")
-    await state.set_state(TaskCreation.waiting_for_title)
-
-
-@router.message(TaskCreation.waiting_for_title)
-async def process_title(message: types.Message, state: FSMContext):
-    if not message.text:
-        return await message.answer("❌ Iltimos, matn ko'rinishida yuboring:")
-    await state.update_data(title=message.text)
-    await message.answer("🔗 Qo'llanma (doc) uchun havolani yuboring:")
-    await state.set_state(TaskCreation.waiting_for_doc)
-
-
-@router.message(TaskCreation.waiting_for_doc)
-async def process_doc(message: types.Message, state: FSMContext):
-    if not message.text:
-        return await message.answer("❌ Havolani matn ko'rinishida yuboring:")
-    await state.update_data(doc_url=message.text.strip())
+    s = get_settings()
+    conn = get_conn()
+    u = conn.execute(
+        "SELECT strikes, is_banned FROM users WHERE user_id = ?",
+        (message.from_user.id,),
+    ).fetchone()
+    conn.close()
+    strikes = u["strikes"] if u else 0
+    banned = u["is_banned"] if u else 0
     await message.answer(
-        "⏰ Dedlayn vaqtini kiriting (O'zbekiston vaqti bilan).\n"
-        f"Hozirgi vaqt: <code>{now_uz().strftime('%Y-%m-%d %H:%M')}</code>\n"
-        "Format: <code>YYYY-MM-DD HH:MM</code>",
-        parse_mode="HTML"
+        f"📌 Sizning holatingiz:\n"
+        f"• Haftalik strike: {strikes} / {s['weekly_strike_limit']}\n"
+        f"• Guruh holati: {'Chetlatilgan (admin orqali qaytish)' if banned else 'Faol'}"
     )
-    await state.set_state(TaskCreation.waiting_for_deadline)
 
 
-@router.message(TaskCreation.waiting_for_deadline)
-async def process_deadline(message: types.Message, state: FSMContext):
-    if not message.text:
+@router.message(F.text == "📅 Reja")
+async def cmd_plans(message: Message) -> None:
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT id, title, kind, deadline_at, external_url FROM plans WHERE status = 'active' ORDER BY deadline_at ASC LIMIT 10"
+    ).fetchall()
+    conn.close()
+    if not rows:
+        await message.answer("📅 Hozircha faol reja yo'q.")
         return
-    try:
-        deadline_dt = datetime.strptime(message.text.strip(), "%Y-%m-%d %H:%M")
-        if deadline_dt <= now_uz():
-            return await message.answer("❌ Dedlayn vaqti hozirgi vaqtdan keyin bo'lishi kerak!")
-    except ValueError:
-        return await message.answer("❌ Format xato! Namuna: <code>2026-11-20 21:00</code>", parse_mode="HTML")
+    lines = ["📅 Faol reja:"]
+    for r in rows:
+        url_part = f" — {r['external_url']}" if r["external_url"] else ""
+        lines.append(f"• [{r['kind'].upper()}] {r['title']} (dedlayn: {r['deadline_at']}){url_part}")
+    await message.answer("\n".join(lines))
 
-    data = await state.get_data()
-    deadline_str = deadline_dt.strftime("%Y-%m-%d %H:%M")
 
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute("UPDATE tasks SET is_closed = 1 WHERE is_closed = 0")
-        c.execute(
-            "INSERT INTO tasks (title, doc_url, deadline, is_closed) VALUES (?, ?, ?, 0)",
-            (data["title"], data["doc_url"], deadline_str)
-        )
-        task_id = c.lastrowid
-        conn.commit()
-
-    scheduler.add_job(
-        check_deadline,
-        trigger="date",
-        run_date=deadline_dt.replace(tzinfo=TZ),
-        args=[task_id],
-        id=f"task_{task_id}",
-        replace_existing=True
+@router.message(F.text == "📝 Vazifalar")
+async def cmd_tasks(message: Message) -> None:
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT id, title, deadline_at FROM plans WHERE status = 'active' AND kind = 'task' ORDER BY deadline_at ASC"
+    ).fetchall()
+    conn.close()
+    if not rows:
+        await message.answer("📝 Hozircha faol vazifa yo'q. Topshiriqni `#vazifa` bilan yuboring.")
+        return
+    text = "📝 Faol vazifalar:\n" + "\n".join(
+        f"• {r['title']} (dedlayn: {r['deadline_at']})" for r in rows
     )
-
-    announcement = (
-        f"📢 <b>YANGI MASHG'ULOT (#{task_id})</b>\n\n"
-        f"📋 <b>Vazifa:</b> {html.escape(data['title'])}\n"
-        f"📚 <b>Qo'llanma:</b> {html.escape(data['doc_url'])}\n"
-        f"⏳ <b>Dedlayn:</b> {deadline_str}\n\n"
-        f"📤 <i>Topshirish uchun vazifangizni (GitHub link, fayl yoki skrinshot) "
-        f"<b>#vazifa</b> xeshtegi bilan guruhga yoki botning o'ziga yuboring.</i>"
-    )
-
-    await safe_send(get_group_id(), announcement)
-    channel_id = get_channel_id()
-    if channel_id:
-        await safe_send(channel_id, announcement)
-
-    await message.answer(f"✅ #{task_id}-mashg'ulot e'lon qilindi va dedlayn taymeri o'rnatildi!")
-    await state.clear()
+    text += "\n\nTopshirish: matn, havola yoki faylga `#vazifa` qo'shib yuboring."
+    await message.answer(text)
 
 
-# ==========================================
-# 7. TOPSHIRIQ QABULI VA TASDIQLASH
-# ==========================================
-@router.message((F.text & F.text.contains("#vazifa")) | (F.caption & F.caption.contains("#vazifa")))
-async def handle_submission(message: types.Message):
-    task = get_active_task()
-    if not task:
-        return await message.reply("ℹ️ Hozirda faol topshiriq yo'q.")
+@router.message(F.text == "✅ Testlar")
+async def cmd_tests(message: Message) -> None:
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT id, title, mode, external_url FROM tests WHERE is_active = 1 ORDER BY id DESC LIMIT 10"
+    ).fetchall()
+    conn.close()
+    if not rows:
+        await message.answer("✅ Hozircha faol testlar yo'q.")
+        return
+    buttons = []
+    for r in rows:
+        if r["mode"] == "external" and r["external_url"]:
+            buttons.append([InlineKeyboardButton(text=f"🔗 {r['title']}", url=r["external_url"])])
+        else:
+            buttons.append([InlineKeyboardButton(text=f"▶️ {r['title']}", callback_data=f"test:start:{r['id']}")])
+    await message.answer("✅ Testlar:", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
-    task_id = task[0]
+
+@router.message(F.text == "🏆 Reyting")
+async def cmd_leaderboard(message: Message) -> None:
+    wk = current_week_key()
+    rows = get_weekly_leaderboard(wk, limit=10)
+    if not rows:
+        await message.answer(f"🏆 {wk} reytingida hali natija yo'q.")
+        return
+    medals = ["🥇", "🥈", "🥉"]
+    lines = [f"🏆 Haftalik reyting ({wk}):"]
+    for idx, r in enumerate(rows):
+        prefix = medals[idx] if idx < 3 else f"{idx + 1}."
+        grade_txt = GRADE_LABELS.get(r["top_grade"] or "", "")
+        lines.append(f"{prefix} {r['full_name']} — {r['total_score']} ball ({grade_txt})")
+    await message.answer("\n".join(lines))
+
+
+# #vazifa qabul qilish va mentor baholashi
+@router.message(F.text.contains("#vazifa") | F.caption.contains("#vazifa"))
+async def handle_task_submission(message: Message) -> None:
+    if not message.from_user:
+        return
     user = message.from_user
+    upsert_user(user.id, user.username, user.full_name)
+    content = message.text or message.caption or "[media]"
 
-    with get_db() as conn:
-        conn.execute("""
-            INSERT INTO users (user_id, username, full_name, strikes, is_active)
-            VALUES (?, ?, ?, 0, 1)
-            ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, full_name=excluded.full_name, is_active=1
-        """, (user.id, user.username, user.full_name))
-        conn.execute("""
-            INSERT INTO submissions (user_id, task_id, status)
-            VALUES (?, ?, 'pending')
-            ON CONFLICT(user_id, task_id) DO UPDATE SET status='pending'
-        """, (user.id, task_id))
-        conn.commit()
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO task_submissions (plan_id, user_id, content, status, submitted_at)
+        VALUES (NULL, ?, ?, 'pending', ?)
+        """,
+        (user.id, content, now_tz().isoformat()),
+    )
+    sub_id = cur.lastrowid
+    conn.commit()
+    admins = [r["user_id"] for r in cur.execute("SELECT user_id FROM admins").fetchall()]
+    conn.close()
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="✅ Qabul qilindi", callback_data=f"sub_ok:{task_id}:{user.id}"),
-        InlineKeyboardButton(text="❌ Qayta ishlang", callback_data=f"sub_no:{task_id}:{user.id}")
-    ]])
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="A'lo", callback_data=f"rev:{sub_id}:alo"),
+                InlineKeyboardButton(text="Yaxshi", callback_data=f"rev:{sub_id}:yaxshi"),
+            ],
+            [
+                InlineKeyboardButton(text="Qoniqarli", callback_data=f"rev:{sub_id}:qoniqarli"),
+                InlineKeyboardButton(text="Qaytarish", callback_data=f"rev:{sub_id}:talabga_javob_bermaydi"),
+            ],
+        ]
+    )
 
-    safe_name = html.escape(user.full_name)
-    safe_user = html.escape(user.username or "yoq")
-
-    if message.chat.id == get_group_id():
-        await message.reply(
-            f"📥 <b>{safe_name}</b> #{task_id}-mashg'ulotni tekshiruvga yubordi.\nMentorlar baholashi kutilmoqda:",
-            parse_mode="HTML",
-            reply_markup=kb
-        )
-    else:
+    for adm_id in admins:
         try:
-            await message.forward(chat_id=OWNER_ID)
+            await message.bot.send_message(
+                adm_id,
+                f"📥 Yangi vazifa #{sub_id}\nKimdan: {user.full_name} (`{user.id}`)\n\n{content[:600]}",
+                parse_mode="Markdown",
+                reply_markup=kb,
+            )
         except Exception:
             pass
-        await safe_send(
-            chat_id=OWNER_ID,
-            text=f"📥 <b>{safe_name}</b> (@{safe_user}) #{task_id}-vazifani bot orqali yubordi:",
-            reply_markup=kb
-        )
-        await message.reply("✅ Vazifangiz mentorlarga yuborildi. Tekshiruv natijasini kuting!")
+
+    await message.reply("✅ Vazifangiz tekshiruvga yuborildi.")
 
 
-@router.callback_query(F.data.startswith(("sub_ok:", "sub_no:")))
-async def review_submission(call: types.CallbackQuery):
-    if not is_admin(call.from_user.id):
-        return await call.answer("❌ Faqat mentorlar vazifani baholay oladi!", show_alert=True)
-
-    action, task_id_str, user_id_str = call.data.split(":")
-    task_id, user_id = int(task_id_str), int(user_id_str)
-    status = "approved" if action == "sub_ok" else "rejected"
-
-    with get_db() as conn:
-        conn.execute("UPDATE submissions SET status = ? WHERE user_id = ? AND task_id = ?", (status, user_id, task_id))
-        conn.commit()
-
-    mentor_name = html.escape(call.from_user.full_name)
-    base_text = html.escape(call.message.text or call.message.caption or "Vazifa")
-
-    if status == "approved":
-        new_text = f"{base_text}\n\n✅ <b>Qabul qilindi!</b> (Mentor: {mentor_name})"
-        await safe_send(user_id, f"🎉 #{task_id}-mashg'ulot bo'yicha vazifangiz <b>qabul qilindi!</b>")
-    else:
-        new_text = f"{base_text}\n\n❌ <b>Qaytarildi: Qayta ishlang!</b> (Mentor: {mentor_name})"
-        await safe_send(user_id, f"⚠️ #{task_id}-mashg'ulot bo'yicha vazifangiz <b>qaytarildi</b>. Xatolarni tuzatib qayta yuboring!")
-
-    try:
-        await call.message.edit_text(new_text, parse_mode="HTML")
-    except TelegramBadRequest:
-        pass
-    await call.answer("Baholandi!")
-
-
-# ==========================================
-# 8. SABABLI KECHIKISH (/uzr tizimi)
-# ==========================================
-@router.message(Command("uzr"))
-async def request_excuse(message: types.Message):
-    task = get_active_task()
-    if not task:
-        return await message.reply("ℹ️ Hozirda faol topshiriq yo'q.")
-
-    task_id, _, _, deadline_str = task
-    deadline_dt = datetime.strptime(deadline_str, "%Y-%m-%d %H:%M")
-
-    if now_uz() > deadline_dt - timedelta(hours=12):
-        return await message.reply(
-            "❌ Uzr so'rash muddati o'tgan! Qoidaga ko'ra dedlayndan kamida 12 soat oldin yozish kerak."
-        )
-
-    parts = message.text.split(maxsplit=1)
-    if len(parts) < 2 or not parts[1].strip():
-        return await message.reply(
-            "✍️ Iltimos, sababini ham qo'shib yozing.\nNamuna: <code>/uzr Kompyuterim buzilib qoldi</code>",
-            parse_mode="HTML"
-        )
-
-    reason = parts[1].strip()
-    user = message.from_user
-
-    with get_db() as conn:
-        conn.execute("""
-            INSERT INTO excuses (user_id, task_id, reason, status)
-            VALUES (?, ?, ?, 'pending')
-            ON CONFLICT(user_id, task_id) DO UPDATE SET reason=excluded.reason, status='pending'
-        """, (user.id, task_id, reason))
-        conn.commit()
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="✅ Qabul qilish", callback_data=f"exc_ok:{task_id}:{user.id}"),
-        InlineKeyboardButton(text="❌ Rad etish", callback_data=f"exc_no:{task_id}:{user.id}")
-    ]])
-
-    await safe_send(
-        chat_id=OWNER_ID,
-        text=(
-            f"🙏 <b>Sababli kechikish so'rovi (#{task_id}-vazifa)</b>\n"
-            f"👤 A'zo: {html.escape(user.full_name)} (@{html.escape(user.username or 'yoq')})\n"
-            f"💬 Sabab: <i>{html.escape(reason)}</i>"
-        ),
-        reply_markup=kb
-    )
-    await message.reply("✅ So'rovingiz adminga yuborildi. Tasdiqlansa, bu safar Strike yozilmaydi.")
-
-
-@router.callback_query(F.data.startswith(("exc_ok:", "exc_no:")))
-async def review_excuse(call: types.CallbackQuery):
-    if not is_admin(call.from_user.id):
-        return await call.answer("❌ Faqat adminlar tasdiqlay oladi!", show_alert=True)
-
-    action, task_id_str, user_id_str = call.data.split(":")
-    task_id, user_id = int(task_id_str), int(user_id_str)
-    status = "approved" if action == "exc_ok" else "rejected"
-
-    with get_db() as conn:
-        conn.execute("UPDATE excuses SET status = ? WHERE user_id = ? AND task_id = ?", (status, user_id, task_id))
-        conn.commit()
-
-    verdict = "✅ Uzr qabul qilindi" if status == "approved" else "❌ Uzr rad etildi"
-    try:
-        await call.message.edit_text(html.escape(call.message.text) + f"\n\n<b>{verdict}</b>", parse_mode="HTML")
-    except TelegramBadRequest:
-        pass
-
-    await safe_send(user_id, f"ℹ️ #{task_id}-vazifa bo'yicha uzr so'rovingiz holati: <b>{verdict}</b>")
-    await call.answer("Saqlandi!")
-
-
-# ==========================================
-# 9. QO'LLANMA VA QOIDALAR (/read, /doc, /qoidalar)
-# ==========================================
-@router.message(Command("read", "doc"))
-async def quick_doc_reply(message: types.Message):
-    if not is_admin(message.from_user.id):
+@router.callback_query(F.data.startswith("rev:"))
+async def cb_review_task(call: CallbackQuery) -> None:
+    if not call.from_user or not is_admin(call.from_user.id):
+        await call.answer("Ruxsat yo'q", show_alert=True)
         return
-    if not message.reply_to_message:
-        return await message.reply("ℹ️ Bu buyruqni savol berilgan xabarga <b>reply</b> qilib yozing.", parse_mode="HTML")
+    _, sub_id_s, grade = call.data.split(":")
+    sub_id = int(sub_id_s)
+    points = GRADE_POINTS.get(grade, 0)
 
-    task = get_active_task()
-    doc_url = task[2] if task else get_setting("default_doc", "Qo'llanma linki hali kiritilmagan")
+    conn = get_conn()
+    row = conn.execute("SELECT user_id, status FROM task_submissions WHERE id = ?", (sub_id,)).fetchone()
+    if not row:
+        conn.close()
+        await call.answer("Topilmadi", show_alert=True)
+        return
 
-    await message.reply_to_message.reply(
-        f"📖 Bu savolning javobi qo'llanmada bor. Avval qo'llanmani diqqat bilan o'qib chiqing:\n👉 {html.escape(doc_url)}",
-        parse_mode="HTML",
-        disable_web_page_preview=True
+    status = "rejected" if grade == "talabga_javob_bermaydi" else "approved"
+    conn.execute(
+        "UPDATE task_submissions SET status = ?, grade = ?, reviewed_by = ? WHERE id = ?",
+        (status, grade, call.from_user.id, sub_id),
     )
+    conn.commit()
+    conn.close()
+
+    record_weekly_result(row["user_id"], "task", grade, points)
+
     try:
-        await message.delete()
+        await call.bot.send_message(
+            row["user_id"],
+            f"📝 Vazifangiz baholandi: *{GRADE_LABELS[grade]}* ({points} ball).",
+            parse_mode="Markdown",
+        )
     except Exception:
         pass
 
+    await call.message.edit_text(f"{call.message.text}\n\n✅ Baholandi: {GRADE_LABELS[grade]}")
+    await call.answer("Saqlandi")
 
-@router.message(Command("qoidalar", "shartlar", "help"))
-async def send_rules_and_guide(message: types.Message):
-    task = get_active_task()
-    current_doc = task[2] if task else get_setting("default_doc", "Kiritilmagan")
-    deadline_info = f"{task[3]} (#{task[0]}-vazifa)" if task else "Hozircha faol vazifa yo'q"
 
-    text = (
-        "🤖 <b>MC Club — Qoidalar va Qo'llanma</b>\n\n"
-        "1️⃣ <b>Vazifa topshirish:</b> Ishingizni (link, fayl yoki rasm) <code>#vazifa</code> xeshtegi bilan yuboring.\n"
-        "2️⃣ <b>Sababli kechikish:</b> Dedlayndan kamida 12 soat oldin <code>/uzr sabab</code> ko'rinishida yozing.\n"
-        "3️⃣ <b>3 ta Strike qoidasi:</b> 3 marta vazifa bajarmagan a'zo guruhdan avtomatik chiqariladi.\n"
-        "4️⃣ <b>Ro'yxatdan o'tish:</b> Bazaga kirish uchun <code>/reg</code> buyrug'ini yozing.\n\n"
-        f"📚 <b>Joriy qo'llanma:</b> {html.escape(current_doc)}\n"
-        f"⏳ <b>Joriy dedlayn:</b> {deadline_info}"
+# Ichki test yechish
+@router.callback_query(F.data.startswith("test:start:"))
+async def cb_start_test(call: CallbackQuery, state: FSMContext) -> None:
+    if not call.from_user:
+        return
+    test_id = int(call.data.split(":")[2])
+    conn = get_conn()
+    test = conn.execute("SELECT * FROM tests WHERE id = ? AND is_active = 1", (test_id,)).fetchone()
+    conn.close()
+    if not test:
+        await call.answer("Test topilmadi", show_alert=True)
+        return
+    questions = json.loads(test["questions_json"] or "[]")
+    if not questions:
+        await call.answer("Savollar yo'q", show_alert=True)
+        return
+
+    await state.set_state(TestStates.taking_test)
+    await state.update_data(test_id=test_id, q_idx=0, correct=0, questions=questions)
+
+    q = questions[0]
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=opt, callback_data=f"ans:{i}")]
+            for i, opt in enumerate(q["options"])
+        ]
     )
-    await message.reply(text, parse_mode="HTML", disable_web_page_preview=True)
+    await call.message.answer(f"❓ Savol 1/{len(questions)}: {q['q']}", reply_markup=kb)
+    await call.answer()
 
 
-# ==========================================
-# 10. DEDLAYN TEKSHIRUVI VA AVTO-KICK (3 STRIKE)
-# ==========================================
-async def check_deadline(task_id: int):
-    group_id = get_group_id()
-    admin_ids = set(get_all_admins())
+@router.callback_query(TestStates.taking_test, F.data.startswith("ans:"))
+async def cb_answer_test(call: CallbackQuery, state: FSMContext) -> None:
+    if not call.from_user:
+        return
+    choice = int(call.data.split(":")[1])
+    data = await state.get_data()
+    questions = data["questions"]
+    q_idx = data["q_idx"]
+    correct = data["correct"]
 
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute("UPDATE tasks SET is_closed = 1 WHERE id = ?", (task_id,))
-        c.execute("SELECT user_id, username, full_name, strikes FROM users WHERE is_active = 1")
-        active_users = c.fetchall()
+    if choice == questions[q_idx]["answer"]:
+        correct += 1
 
-        violators_report = []
-
-        for user_id, username, full_name, strikes in active_users:
-            if user_id in admin_ids:
-                continue
-
-            c.execute("SELECT status FROM submissions WHERE user_id = ? AND task_id = ?", (user_id, task_id))
-            sub = c.fetchone()
-            if sub and sub[0] == "approved":
-                continue
-
-            c.execute("SELECT status FROM excuses WHERE user_id = ? AND task_id = ?", (user_id, task_id))
-            exc = c.fetchone()
-            if exc and exc[0] == "approved":
-                continue
-
-            new_strikes = strikes + 1
-            raw_mention = f"@{username}" if username else full_name
-            safe_mention = html.escape(raw_mention)
-
-            if new_strikes >= 3:
-                c.execute("UPDATE users SET strikes = ?, is_active = 0 WHERE user_id = ?", (new_strikes, user_id))
-                violators_report.append(f"🚫 {safe_mention} (3/3 — Guruhdan chetlatildi)")
-                if group_id:
-                    try:
-                        await bot.ban_chat_member(chat_id=group_id, user_id=user_id)
-                        await bot.unban_chat_member(chat_id=group_id, user_id=user_id)
-                    except Exception as e:
-                        logger.warning(f"Kick xatoligi ({user_id}): {e}")
-            else:
-                c.execute("UPDATE users SET strikes = ? WHERE user_id = ?", (new_strikes, user_id))
-                violators_report.append(f"⚠️ {safe_mention} ({new_strikes}/3)")
-
-        conn.commit()
-
-    if violators_report:
-        report_text = (
-            f"⏰ <b>#{task_id}-mashg'ulot dedlayni tugadi!</b>\n\n"
-            f"Topshiriqni bajarmaganlar ro'yxati:\n" + "\n".join(violators_report)
+    q_idx += 1
+    if q_idx < len(questions):
+        await state.update_data(q_idx=q_idx, correct=correct)
+        q = questions[q_idx]
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=opt, callback_data=f"ans:{i}")]
+                for i, opt in enumerate(q["options"])
+            ]
         )
+        await call.message.edit_text(f"❓ Savol {q_idx + 1}/{len(questions)}: {q['q']}", reply_markup=kb)
     else:
-        report_text = f"🎉 <b>#{task_id}-mashg'ulot dedlayni tugadi!</b> Barcha faol a'zolar vazifani o'z vaqtida bajardi!"
+        total = len(questions)
+        percent = (correct / total) * 100
+        grade = score_to_grade(percent)
+        points = GRADE_POINTS[grade]
 
-    await safe_send(group_id, report_text)
+        conn = get_conn()
+        conn.execute(
+            """
+            INSERT INTO test_results (test_id, user_id, score, total, grade, submitted_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(test_id, user_id) DO UPDATE SET
+                score = excluded.score,
+                total = excluded.total,
+                grade = excluded.grade,
+                submitted_at = excluded.submitted_at
+            """,
+            (data["test_id"], call.from_user.id, correct, total, grade, now_tz().isoformat()),
+        )
+        conn.commit()
+        conn.close()
+
+        record_weekly_result(call.from_user.id, "test", grade, points)
+        await state.clear()
+        await call.message.edit_text(
+            f"✅ Test yakunlandi!\nNatija: {correct}/{total} ({percent:.0f}%)\nDaraja: {GRADE_LABELS[grade]} ({points} ball)"
+        )
+    await call.answer()
 
 
-# ==========================================
-# 11. RENDER UCHUN WEB-SERVER VA ISHGA TUSHIRISH
-# ==========================================
-def restore_scheduled_tasks():
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute("SELECT id, deadline FROM tasks WHERE is_closed = 0")
-        open_tasks = c.fetchall()
+# Admin callbacklar
+@router.callback_query(F.data == "adm:limit")
+async def cb_adm_limit(call: CallbackQuery, state: FSMContext) -> None:
+    if not call.from_user or not is_admin(call.from_user.id):
+        return
+    await state.set_state(AdminStates.waiting_strike_limit)
+    await call.message.answer("Haftalik strike limitini kiriting (masalan: 3):")
+    await call.answer()
 
-    for task_id, deadline_str in open_tasks:
+
+@router.message(AdminStates.waiting_strike_limit)
+async def msg_set_limit(message: Message, state: FSMContext) -> None:
+    if not message.text or not message.text.isdigit():
+        await message.answer("Faqat musbat son kiriting.")
+        return
+    val = max(1, int(message.text))
+    conn = get_conn()
+    conn.execute("UPDATE settings SET weekly_strike_limit = ? WHERE id = 1", (val,))
+    conn.commit()
+    conn.close()
+    await state.clear()
+    await message.answer(f"✅ Haftalik strike limiti {val} ga o'zgartirildi.")
+
+
+@router.callback_query(F.data == "adm:clear_all")
+async def cb_clear_all(call: CallbackQuery) -> None:
+    if not call.from_user or not is_admin(call.from_user.id):
+        return
+    n = archive_and_reset_strikes("manual_all", reset_by=call.from_user.id)
+    await call.message.answer(f"🧹 Barcha foydalanuvchilarning jarimasi arxivlandi va tozalandi ({n} ta yozuv).")
+    await call.answer()
+
+
+@router.callback_query(F.data == "adm:clear_user")
+async def cb_clear_user(call: CallbackQuery, state: FSMContext) -> None:
+    if not call.from_user or not is_admin(call.from_user.id):
+        return
+    await state.set_state(AdminStates.waiting_clear_user_id)
+    await call.message.answer("Jarimasini tozalamoqchi bo'lgan foydalanuvchi Telegram ID sini kiriting:")
+    await call.answer()
+
+
+@router.message(AdminStates.waiting_clear_user_id)
+async def msg_clear_user(message: Message, state: FSMContext) -> None:
+    if not message.text or not message.text.isdigit():
+        await message.answer("To'g'ri raqamli ID kiriting.")
+        return
+    uid = int(message.text)
+    archive_and_reset_strikes("manual_user", reset_by=message.from_user.id, target_user_id=uid)
+    await state.clear()
+    await message.answer(f"🧹 `{uid}` jarimasi arxivlandi va tozalandi.", parse_mode="Markdown")
+
+
+@router.callback_query(F.data == "adm:unban")
+async def cb_unban_prompt(call: CallbackQuery, state: FSMContext) -> None:
+    if not call.from_user or not is_admin(call.from_user.id):
+        return
+    await state.set_state(AdminStates.waiting_unban_user_id)
+    await call.message.answer("Guruhga qaytarmoqchi bo'lgan foydalanuvchi Telegram ID sini kiriting:")
+    await call.answer()
+
+
+@router.message(AdminStates.waiting_unban_user_id)
+async def msg_unban_user(message: Message, state: FSMContext) -> None:
+    if not message.text or not message.text.isdigit():
+        await message.answer("To'g'ri raqamli ID kiriting.")
+        return
+    uid = int(message.text)
+    s = get_settings()
+    group_id = s["group_id"]
+    if not group_id:
+        await message.answer("Avval guruhni /set_group bilan ulang.")
+        await state.clear()
+        return
+    try:
+        await message.bot.unban_chat_member(chat_id=group_id, user_id=uid, only_if_banned=True)
+    except Exception as e:
+        logger.warning("Unban xato: %s", e)
+
+    conn = get_conn()
+    conn.execute("UPDATE users SET is_banned = 0, strikes = 0 WHERE user_id = ?", (uid,))
+    conn.commit()
+    conn.close()
+    await state.clear()
+    await message.answer(f"♻️ `{uid}` guruhga qaytarildi (unban + strike 0).", parse_mode="Markdown")
+
+
+@router.callback_query(F.data == "adm:toggle_auto")
+async def cb_toggle_auto(call: CallbackQuery) -> None:
+    if not call.from_user or not is_admin(call.from_user.id):
+        return
+    s = get_settings()
+    new_val = 0 if s["auto_weekly_reset"] else 1
+    conn = get_conn()
+    conn.execute("UPDATE settings SET auto_weekly_reset = ? WHERE id = 1", (new_val,))
+    conn.commit()
+    conn.close()
+    await call.message.edit_reply_markup(reply_markup=admin_panel_kb(get_settings()))
+    await call.answer("Yangilandi")
+
+
+@router.callback_query(F.data == "adm:add_plan")
+async def cb_add_plan(call: CallbackQuery, state: FSMContext) -> None:
+    if not call.from_user or not is_admin(call.from_user.id):
+        return
+    await state.set_state(AdminStates.waiting_plan_title)
+    await call.message.answer("Reja nomini kiriting:")
+    await call.answer()
+
+
+@router.message(AdminStates.waiting_plan_title)
+async def msg_plan_title(message: Message, state: FSMContext) -> None:
+    await state.update_data(title=message.text.strip())
+    await state.set_state(AdminStates.waiting_plan_kind)
+    await message.answer("Turi: `task`, `test` yoki `event` deb yozing:", parse_mode="Markdown")
+
+
+@router.message(AdminStates.waiting_plan_kind)
+async def msg_plan_kind(message: Message, state: FSMContext) -> None:
+    kind = (message.text or "").strip().lower()
+    if kind not in ("task", "test", "event"):
+        await message.answer("Faqat `task`, `test` yoki `event`.", parse_mode="Markdown")
+        return
+    await state.update_data(kind=kind)
+    await state.set_state(AdminStates.waiting_plan_deadline)
+    await message.answer("Dedlaynni `YYYY-MM-DD HH:MM` formatida kiriting (Asia/Tashkent):", parse_mode="Markdown")
+
+
+@router.message(AdminStates.waiting_plan_deadline)
+async def msg_plan_deadline(message: Message, state: FSMContext) -> None:
+    txt = (message.text or "").strip()
+    try:
+        datetime.strptime(txt, "%Y-%m-%d %H:%M")
+    except ValueError:
+        await message.answer("Format noto'g'ri. Masalan: `2026-12-25 20:00`", parse_mode="Markdown")
+        return
+    await state.update_data(deadline=txt)
+    await state.set_state(AdminStates.waiting_plan_url)
+    await message.answer("Havola kiriting yoki `-` deb yozing:")
+
+
+@router.message(AdminStates.waiting_plan_url)
+async def msg_plan_url(message: Message, state: FSMContext) -> None:
+    url = "" if (message.text or "").strip() == "-" else (message.text or "").strip()
+    data = await state.get_data()
+    conn = get_conn()
+    conn.execute(
+        """
+        INSERT INTO plans (title, kind, external_url, deadline_at, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (data["title"], data["kind"], url, data["deadline"], now_tz().isoformat()),
+    )
+    conn.commit()
+    conn.close()
+    await state.clear()
+    await message.answer("✅ Reja qo'shildi.")
+
+
+@router.callback_query(F.data.in_(("adm:add_test_int", "adm:add_test_ext")))
+async def cb_add_test(call: CallbackQuery, state: FSMContext) -> None:
+    if not call.from_user or not is_admin(call.from_user.id):
+        return
+    mode = "external" if call.data.endswith("ext") else "internal"
+    await state.update_data(test_mode=mode)
+    await state.set_state(AdminStates.waiting_test_title)
+    await call.message.answer("Test nomini kiriting:")
+    await call.answer()
+
+
+@router.message(AdminStates.waiting_test_title)
+async def msg_test_title(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    await state.update_data(test_title=(message.text or "").strip())
+    if data.get("test_mode") == "external":
+        await state.set_state(AdminStates.waiting_test_url)
+        await message.answer("Tashqi test havolasini yuboring:")
+    else:
+        await state.set_state(AdminStates.waiting_test_questions)
+        await message.answer(
+            'Savollarni JSON ro\'yxat ko\'rinishida yuboring:\n'
+            '[{"q":"2+2?","options":["3","4"],"answer":1}]'
+        )
+
+
+@router.message(AdminStates.waiting_test_url)
+async def msg_test_url(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    conn = get_conn()
+    conn.execute(
+        "INSERT INTO tests (title, mode, external_url, questions_json, created_at) VALUES (?, 'external', ?, '[]', ?)",
+        (data["test_title"], (message.text or "").strip(), now_tz().isoformat()),
+    )
+    conn.commit()
+    conn.close()
+    await state.clear()
+    await message.answer("✅ Tashqi test qo'shildi.")
+
+
+@router.message(AdminStates.waiting_test_questions)
+async def msg_test_questions(message: Message, state: FSMContext) -> None:
+    try:
+        questions = json.loads(message.text or "[]")
+        assert isinstance(questions, list) and len(questions) > 0
+    except Exception:
+        await message.answer("JSON format xato. Qayta urinib ko'ring.")
+        return
+    data = await state.get_data()
+    conn = get_conn()
+    conn.execute(
+        "INSERT INTO tests (title, mode, external_url, questions_json, created_at) VALUES (?, 'internal', '', ?, ?)",
+        (data["test_title"], json.dumps(questions, ensure_ascii=False), now_tz().isoformat()),
+    )
+    conn.commit()
+    conn.close()
+    await state.clear()
+    await message.answer("✅ Ichki test qo'shildi.")
+
+
+# Avtomatik vazifalar (APScheduler)
+async def job_plan_reminders(bot: Bot) -> None:
+    s = get_settings()
+    group_id = s["group_id"]
+    if not group_id:
+        return
+    now = now_tz().replace(tzinfo=None)
+    conn = get_conn()
+    rows = conn.execute("SELECT * FROM plans WHERE status = 'active'").fetchall()
+
+    for r in rows:
         try:
-            deadline_dt = datetime.strptime(deadline_str, "%Y-%m-%d %H:%M")
-            if deadline_dt > now_uz():
-                scheduler.add_job(
-                    check_deadline,
-                    trigger="date",
-                    run_date=deadline_dt.replace(tzinfo=TZ),
-                    args=[task_id],
-                    id=f"task_{task_id}",
-                    replace_existing=True
-                )
-            else:
-                scheduler.add_job(check_deadline, args=[task_id])
-        except Exception as e:
-            logger.error(f"Taymerni tiklashda xato (task {task_id}): {e}")
+            dl = datetime.strptime(r["deadline_at"], "%Y-%m-%d %H:%M")
+        except ValueError:
+            continue
+        diff = dl - now
+        if timedelta(hours=23, minutes=30) <= diff <= timedelta(hours=24, minutes=30) and not r["notified_24h"]:
+            await bot.send_message(group_id, f"⏰ Eslatma (24s): {r['title']} [{r['kind']}] — {r['deadline_at']}")
+            conn.execute("UPDATE plans SET notified_24h = 1 WHERE id = ?", (r["id"],))
+        elif timedelta(hours=1, minutes=30) <= diff <= timedelta(hours=2, minutes=30) and not r["notified_2h"]:
+            await bot.send_message(group_id, f"🚨 Eslatma (2s): {r['title']} [{r['kind']}] — {r['deadline_at']}")
+            conn.execute("UPDATE plans SET notified_2h = 1 WHERE id = ?", (r["id"],))
+
+    conn.commit()
+    conn.close()
 
 
-async def health_check(request):
-    return web.Response(text="MC Club Nazoratchi Bot 24/7 ishlamoqda!")
+async def job_weekly_leaderboard(bot: Bot) -> None:
+    s = get_settings()
+    group_id = s["group_id"]
+    if not group_id:
+        return
+    wk = current_week_key()
+    rows = get_weekly_leaderboard(wk, limit=5)
+    if not rows:
+        return
+    medals = ["🥇", "🥈", "🥉", "4.", "5."]
+    lines = [f"🏁 Haftalik yakuniy reyting ({wk}):"]
+    for i, r in enumerate(rows):
+        lines.append(f"{medals[i]} {r['full_name']} — {r['total_score']} ball")
+    await bot.send_message(group_id, "\n".join(lines))
 
 
-async def start_web_server():
-    """Render.com Web Service port tekshiruvidan o'tishi uchun mini-server"""
+async def job_weekly_strike_reset(bot: Bot) -> None:
+    s = get_settings()
+    if not s["auto_weekly_reset"]:
+        return
+    n = archive_and_reset_strikes("auto", reset_by=None)
+    if s["group_id"]:
+        await bot.send_message(
+            s["group_id"],
+            f"🔄 Haftalik strike hisoblagichi tozalandi ({n} ta yozuv arxivlandi). Yangi hafta boshlandi!",
+        )
+
+
+async def start_health_server() -> web.AppRunner:
+    async def health(_request: web.Request) -> web.Response:
+        return web.Response(text="OK")
+
     app = web.Application()
-    app.router.add_get("/", health_check)
-    app.router.add_get("/health", health_check)
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.getenv("PORT", 10000))
-    site = web.TCPSite(runner, "0.0.0.0", port)
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    logger.info(f"Render uchun Web-port muvaffaqiyatli ochildi: {port}")
+    return runner
 
 
-async def main():
+async def main() -> None:
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN .env da ko'rsatilmagan")
     init_db()
+
+    bot = Bot(token=BOT_TOKEN)
+    dp = Dispatcher()
+    dp.include_router(router)
+
+    scheduler = AsyncIOScheduler(timezone=TZ)
+    scheduler.add_job(job_plan_reminders, "interval", minutes=15, args=[bot])
+    scheduler.add_job(job_weekly_leaderboard, "cron", day_of_week="sun", hour=23, minute=50, args=[bot])
+    scheduler.add_job(job_weekly_strike_reset, "cron", day_of_week="sun", hour=23, minute=59, args=[bot])
     scheduler.start()
-    restore_scheduled_tasks()
-    await start_web_server()
-    logger.info("MC Club Bot serverda muvaffaqiyatli ishga tushdi!")
-    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+
+    runner = await start_health_server()
+    try:
+        await dp.start_polling(bot)
+    finally:
+        scheduler.shutdown(wait=False)
+        await runner.cleanup()
+        await bot.session.close()
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except (KeyboardInterrupt, SystemExit):
-        logger.info("Bot to'xtatildi.")
+    asyncio.run(main())
